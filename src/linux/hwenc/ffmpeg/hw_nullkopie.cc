@@ -84,6 +84,24 @@ constexpr uint32_t Fourcc(char a, char b, char c, char d) {
 }
 constexpr uint64_t kModInvalid = 0x00ffffffffffffffULL;
 
+// ★ Intel-Puffer mit Komprimierung (CCS) gehen NIE in den VA-Import (Vorfall
+// 04.12.2026, Haltoan: Tiger Lake, KDE, ganzer Bildschirm). KWin bot
+// Y_TILED_GEN12_RC_CCS_CC (…08) an, der iHD-Treiber lehnte ab; nach dem
+// Neuverhandeln kam Y_TILED_GEN12_RC_CCS (…06, 2 Ebenen) — den nahm iHD an,
+// las ihn aber wie unkomprimiert: körniges Blockmuster und Flackern bei allen
+// Empfängern. Einzelne Fenster kamen unkomprimiert und blieben sauber.
+// Darum eine POSITIVLISTE: nur die bekannten Kachelungen ohne Komprimierung
+// (drm_fourcc.h: X=1, Y=2, Yf=3, 4=9). Alle anderen Intel-Modifier (CCS 4–8,
+// 10–17 und künftige) nehmen den alten Weg über EGL, der die Komprimierung
+// beherrscht — bzw. fallen beim Neuverhandeln weg (`ModifierUnbrauchbar`).
+// Andere Hersteller (AMD/DCC, gemessen sauber) bleiben unberührt.
+constexpr uint64_t kModVendorIntel = 0x01;
+bool IntelKomprimiert(uint64_t m) {
+  if (m == kModInvalid || (m >> 56) != kModVendorIntel) return false;
+  const uint64_t art = m & 0x00ffffffffffffffULL;
+  return !(art == 1 || art == 2 || art == 3 || art == 9);
+}
+
 // SPA_VIDEO_FORMAT_* (spa/param/video/raw.h): RGBx=7, BGRx=8, RGBA=11, BGRA=12.
 // Speicherreihenfolge → DRM-Format → VA-Format.
 bool FormatAus(uint32_t spa, uint32_t* drm, uint32_t* va) {
@@ -346,6 +364,7 @@ class Wandler : public webrtc::HcDmaBufWandler {
   }
 
   bool ModifierUnbrauchbar(const webrtc::HcDmaBufBild& b) override {
+    if (IntelKomprimiert(b.modifier)) return true;
     std::lock_guard<std::mutex> sperre(m_);
     return gescheitert_.count(Schluessel(b)) > 0;
   }
@@ -400,6 +419,12 @@ class Wandler : public webrtc::HcDmaBufWandler {
     // VA würde raten. Dann lieber der bewährte Weg über EGL.
     if (b.modifier == kModInvalid) {
       Einmal(&warn_mod_, "Null-Kopie: Puffer ohne Modifier — alter Weg");
+      return nullptr;
+    }
+    if (IntelKomprimiert(b.modifier)) {
+      Einmal(&warn_ccs_, "Null-Kopie: Intel-Modifier 0x%llx ist komprimiert (CCS) — "
+             "nicht übernehmen, neu verhandeln, sonst alter Weg",
+             static_cast<unsigned long long>(b.modifier));
       return nullptr;
     }
     {
@@ -532,7 +557,7 @@ class Wandler : public webrtc::HcDmaBufWandler {
   std::mutex m_;
   std::set<Key> gescheitert_;
   std::map<Key, int> fehl_folge_;
-  bool warn_format_ = false, warn_mod_ = false, erstes_ = false;
+  bool warn_format_ = false, warn_mod_ = false, warn_ccs_ = false, erstes_ = false;
   int64_t pause_bis_ms_ = 0, fenster_ms_ = 0;   // unter m_
   std::atomic<int64_t> bericht_ms_{0};
 };
