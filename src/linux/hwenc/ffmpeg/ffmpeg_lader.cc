@@ -6,6 +6,8 @@
 #include <dlfcn.h>
 #include <unistd.h>
 
+#include <cstdarg>
+#include <cstdio>
 #include <mutex>
 
 #include "rtc_base/logging.h"
@@ -20,6 +22,38 @@ Api g_api;
 bool g_geladen = false;
 std::string g_name;
 std::once_flag g_einmal;
+
+// ★ hwenc.21 (05.12.2026, NVIDIA-Vorbereitung): FFmpegs eigene Meldungen —
+// etwa „OpenEncodeSessionEx failed“, „No capable devices found“ oder eine zu
+// alte Treiber-API bei NVENC — gingen bisher nur nach stderr und kamen in
+// keinem Diagnose-Bündel an. Ab Warnstufe jetzt ins hwenc.log: gedeckelt auf
+// 300 Zeilen je Prozess (verlorene Pakete lassen den Decoder sonst fluten),
+// eine gleiche Folgezeile nur gezählt.
+void FfmpegProtokoll(void* avcl, int stufe, const char* format, va_list args) {
+  if (stufe > AV_LOG_WARNING) return;
+  static std::mutex sperre;
+  static int zeilen = 0;
+  static std::string letzte;
+  static int gleich = 0;
+  char text[512];
+  std::vsnprintf(text, sizeof text, format, args);
+  size_t n = std::strlen(text);
+  while (n > 0 && (text[n - 1] == '\n' || text[n - 1] == '\r')) text[--n] = 0;
+  const AVClass* klasse = avcl ? *static_cast<const AVClass* const*>(avcl) : nullptr;
+  const char* wer = klasse && klasse->class_name ? klasse->class_name : "ffmpeg";
+  std::string zeile = std::string(wer) + ": " + text;
+  std::lock_guard<std::mutex> halt(sperre);
+  if (zeile == letzte) { ++gleich; return; }
+  if (zeilen >= 300) return;
+  if (gleich > 0) Protokoll("FFmpeg: (vorige Zeile %d× wiederholt)", gleich);
+  gleich = 0;
+  letzte = zeile;
+  if (++zeilen == 300) {
+    Protokoll("FFmpeg: 300 Meldungen erreicht — weitere nicht mehr ins Protokoll");
+    return;
+  }
+  Protokoll("FFmpeg %s: %s", stufe <= AV_LOG_ERROR ? "Fehler" : "Warnung", zeile.c_str());
+}
 
 // ★ Nur die EINE Hauptversion, deren Header hier mitliegen. Die Strukturen
 // (AVCodecContext, AVFrame, AVHWFramesContext) fassen wir direkt an; ihre
@@ -189,6 +223,14 @@ void LadenEinmal() {
   if (!dek) {
     RTC_LOG(LS_WARNING) << "[hwenc] FFmpeg ohne vollständige Dekoder-Funktionen — "
                            "Hardware-Dekodierung aus, Encoder unberührt";
+  }
+
+  // hwenc.21: FFmpeg-Meldungen ins hwenc.log (s. FfmpegProtokoll). Fehlt die
+  // Funktion, bleibt es beim alten Verhalten (stderr) — kein Grund zum Abbruch.
+  using LogRueckruf = void (*)(void*, int, const char*, va_list);
+  using SetzeRueckruf = void (*)(LogRueckruf);
+  if (auto setzen = reinterpret_cast<SetzeRueckruf>(dlsym(avutil, "av_log_set_callback"))) {
+    setzen(&FfmpegProtokoll);
   }
 
   g_name = mitgeliefert ? kAvcodecMit : kAvcodecName;

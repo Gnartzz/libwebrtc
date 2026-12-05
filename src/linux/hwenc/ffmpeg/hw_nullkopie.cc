@@ -102,6 +102,18 @@ bool IntelKomprimiert(uint64_t m) {
   return !(art == 1 || art == 2 || art == 3 || art == 9);
 }
 
+// ★ hwenc.21 (05.12.2026, NVIDIA-Vorbereitung): Nur Puffer, die ein VA-Treiber
+// von Intel oder AMD sicher lesen kann, gehen in den Import: LINEAR (Hersteller
+// 0x00), Intel (0x01, ohne CCS) und AMD (0x02). NVIDIA-Kachelungen (0x03) und
+// alles andere nie — ein nachsichtiger Treiber könnte sie wie bei CCS still
+// falsch lesen (Rechner mit zwei Grafikkarten, Desktop auf NVIDIA, Encoder per
+// VA-API auf Intel). Sie fallen beim Neuverhandeln weg bzw. nehmen den alten Weg.
+bool FremderHersteller(uint64_t m) {
+  if (m == kModInvalid) return false;
+  const uint64_t hersteller = m >> 56;
+  return hersteller > 0x02;
+}
+
 // SPA_VIDEO_FORMAT_* (spa/param/video/raw.h): RGBx=7, BGRx=8, RGBA=11, BGRA=12.
 // Speicherreihenfolge → DRM-Format → VA-Format.
 bool FormatAus(uint32_t spa, uint32_t* drm, uint32_t* va) {
@@ -364,7 +376,7 @@ class Wandler : public webrtc::HcDmaBufWandler {
   }
 
   bool ModifierUnbrauchbar(const webrtc::HcDmaBufBild& b) override {
-    if (IntelKomprimiert(b.modifier)) return true;
+    if (IntelKomprimiert(b.modifier) || FremderHersteller(b.modifier)) return true;
     std::lock_guard<std::mutex> sperre(m_);
     return gescheitert_.count(Schluessel(b)) > 0;
   }
@@ -425,6 +437,13 @@ class Wandler : public webrtc::HcDmaBufWandler {
       Einmal(&warn_ccs_, "Null-Kopie: Intel-Modifier 0x%llx ist komprimiert (CCS) — "
              "nicht übernehmen, neu verhandeln, sonst alter Weg",
              static_cast<unsigned long long>(b.modifier));
+      return nullptr;
+    }
+    if (FremderHersteller(b.modifier)) {
+      Einmal(&warn_fremd_, "Null-Kopie: Modifier 0x%llx (Hersteller 0x%02llx) — nicht für "
+             "VA-API, neu verhandeln, sonst alter Weg",
+             static_cast<unsigned long long>(b.modifier),
+             static_cast<unsigned long long>(b.modifier >> 56));
       return nullptr;
     }
     {
@@ -557,7 +576,8 @@ class Wandler : public webrtc::HcDmaBufWandler {
   std::mutex m_;
   std::set<Key> gescheitert_;
   std::map<Key, int> fehl_folge_;
-  bool warn_format_ = false, warn_mod_ = false, warn_ccs_ = false, erstes_ = false;
+  bool warn_format_ = false, warn_mod_ = false, warn_ccs_ = false, warn_fremd_ = false,
+       erstes_ = false;
   int64_t pause_bis_ms_ = 0, fenster_ms_ = 0;   // unter m_
   std::atomic<int64_t> bericht_ms_{0};
 };
@@ -619,7 +639,10 @@ bool EinrichtenIntern() {
   const char* hersteller = va->fn.vaQueryVendorString(va->dpy);
   const std::string h = hersteller ? hersteller : "?";
   // nvidia-vaapi-driver kann nur dekodieren; Gallium-VDPAU-Brücken ebenso.
-  if (h.find("NVIDIA") != std::string::npos || h.find("VDPAU") != std::string::npos) {
+  // ★ hwenc.21: nvidia-vaapi-driver meldet sich als „VA-API NVDEC driver …“ —
+  // „NVDEC“ prüfte bisher nur der Decoder, nicht die Null-Kopie.
+  if (h.find("NVIDIA") != std::string::npos || h.find("NVDEC") != std::string::npos ||
+      h.find("VDPAU") != std::string::npos) {
     Protokoll("Null-Kopie: Treiber %s — alter Weg", h.c_str());
     api.av_buffer_unref(&va->geraet);
     delete va;

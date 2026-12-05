@@ -24,6 +24,8 @@
 #include "api/video_codecs/h264_profile_level_id.h"
 
 #include <dlfcn.h>
+#include <va/va.h>
+#include "libavutil/hwcontext_vaapi.h"
 #include "media/base/media_constants.h"
 #include "modules/video_coding/codecs/h264/include/h264_globals.h"
 #include "modules/video_coding/include/video_codec_interface.h"
@@ -96,16 +98,111 @@ int ProfilAus(const webrtc::SdpVideoFormat& format) {
 // ── Verfügbar? ──────────────────────────────────────────────────────────────
 namespace {
 
+// ★ hwenc.21 (05.12.2026): Notschalter für den Encoder, im Feld und für
+// Prüfläufe. Leer = automatisch; „0“/„aus“ = Software; „vaapi“ bzw. „nvenc“ =
+// nur dieser Weg (scheitert er, Software).
+std::string HwencSchalter() {
+  const char* e = std::getenv("HONEYCORD_HWENC");
+  return e ? std::string(e) : std::string();
+}
+
+// Erste Zeile von /proc/driver/nvidia/version (proprietärer Treiber), sonst „?“.
+std::string NvidiaTreiberFassung() {
+  std::FILE* f = std::fopen("/proc/driver/nvidia/version", "r");
+  if (!f) return "? (kein /proc/driver/nvidia/version)";
+  char z[256] = {0};
+  const bool ok = std::fgets(z, sizeof z, f) != nullptr;
+  std::fclose(f);
+  if (!ok) return "?";
+  size_t n = std::strlen(z);
+  while (n > 0 && (z[n - 1] == '\n' || z[n - 1] == '\r')) z[--n] = 0;
+  return z;
+}
+
+// ★★ hwenc.21: NVENC WIRKLICH öffnen, nicht nur das CUDA-Gerät. Bis hwenc.20
+// galt „CUDA-Gerät geht“ als „NVENC geht“ — eine Karte ohne Encoder
+// (GeForce MX, GT 1030), erschöpfte Sitzungen oder eine fehlende
+// libnvidia-encode.so.1 hätten NVENC gewählt und dann JEDES Öffnen in Software
+// fallen lassen, ohne die Intel-/AMD-Karte daneben je zu versuchen. Dieselben
+// Optionen wie in CodecOeffnen; 256×256, kein Bild, sofort wieder zu.
+bool NvencOeffnenGeht(std::string* grund) {
+  const auto& api = ffmpeg::Zugriff();
+  const AVCodec* codec = api.avcodec_find_encoder_by_name("h264_nvenc");
+  if (!codec) { *grund = "FFmpeg ohne h264_nvenc"; return false; }
+  AVCodecContext* ctx = api.avcodec_alloc_context3(codec);
+  if (!ctx) { *grund = "kein Speicher"; return false; }
+  ctx->width = 256;
+  ctx->height = 256;
+  ctx->pix_fmt = AV_PIX_FMT_NV12;
+  ctx->time_base = AVRational{1, 30};
+  ctx->framerate = AVRational{30, 1};
+  ctx->bit_rate = 1000000;
+  ctx->gop_size = 1 << 20;
+  ctx->max_b_frames = 0;
+  api.av_opt_set(ctx->priv_data, "preset", "p1", 0);
+  api.av_opt_set(ctx->priv_data, "tune", "ull", 0);
+  api.av_opt_set(ctx->priv_data, "rc", "cbr", 0);
+  api.av_opt_set_int(ctx->priv_data, "delay", 0, 0);
+  api.av_opt_set_int(ctx->priv_data, "rc-lookahead", 0, 0);
+  api.av_opt_set_int(ctx->priv_data, "zerolatency", 1, 0);
+  api.av_opt_set_int(ctx->priv_data, "forced-idr", 1, 0);
+  api.av_opt_set(ctx->priv_data, "profile", "main", 0);
+  const int r = api.avcodec_open2(ctx, codec, nullptr);
+  api.avcodec_free_context(&ctx);
+  if (r < 0) { *grund = ffmpeg::FehlerText(r); return false; }
+  return true;
+}
+
+// ★★ hwenc.21: Kann der VA-Treiber H.264 KODIEREN? Nur eine Abfrage der
+// Fähigkeiten (vaQueryConfigEntrypoints) — es entsteht kein Encoder und kein
+// Kontext, also kein neues Risiko für VCN (hwenc.19). Bis hwenc.20 zählte nur,
+// ob das Gerät aufging: nouveau (Mesa) und nvidia-vaapi-driver öffnen ein
+// VA-Gerät, kodieren können beide nicht → „VA-API“ gewählt, jedes Öffnen
+// gescheitert, Software. Unbekannt (Funktion fehlt, Abfrage scheitert) = wie
+// bisher „ja“.
+bool VaKannKodieren(AVBufferRef* geraet, std::string* befund) {
+  void* va = ::dlopen("libva.so.2", RTLD_NOW | RTLD_NOLOAD);
+  if (!va) { *befund = "libva nicht geladen — angenommen"; return true; }
+  using MaxFn = int (*)(VADisplay);
+  using AbfrageFn = VAStatus (*)(VADisplay, VAProfile, VAEntrypoint*, int*);
+  auto max_fn = reinterpret_cast<MaxFn>(::dlsym(va, "vaMaxNumEntrypoints"));
+  auto abfrage = reinterpret_cast<AbfrageFn>(::dlsym(va, "vaQueryConfigEntrypoints"));
+  ::dlclose(va);  // nur der Referenzzähler; libavutil hält sie weiter
+  if (!max_fn || !abfrage) { *befund = "Abfrage nicht verfügbar — angenommen"; return true; }
+  auto* hw = reinterpret_cast<AVHWDeviceContext*>(geraet->data);
+  VADisplay dpy = reinterpret_cast<AVVAAPIDeviceContext*>(hw->hwctx)->display;
+  const int max = max_fn(dpy);
+  if (max <= 0 || max > 64) { *befund = "Abfrage ohne Ergebnis — angenommen"; return true; }
+  std::vector<VAEntrypoint> punkte(static_cast<size_t>(max));
+  bool irgendwas = false;
+  for (VAProfile profil : {VAProfileH264ConstrainedBaseline, VAProfileH264Main, VAProfileH264High}) {
+    int n = 0;
+    if (abfrage(dpy, profil, punkte.data(), &n) != VA_STATUS_SUCCESS) continue;
+    irgendwas = true;
+    for (int i = 0; i < n && i < max; ++i) {
+      if (punkte[i] == VAEntrypointEncSlice || punkte[i] == VAEntrypointEncSliceLP) {
+        *befund = "H.264-Encoder vorhanden";
+        return true;
+      }
+    }
+  }
+  *befund = irgendwas ? "H.264 nur zum Dekodieren" : "kein H.264";
+  return false;
+}
+
 // Probiert EINEN Weg wirklich aus: Encoder vorhanden und Gerät zu öffnen.
 //
 // ★ Keine Vermutung, sondern eine Probe. Ein System kann /dev/dri haben und
 // trotzdem keinen brauchbaren Treiber; `h264_nvenc` liegt in jedem FFmpeg,
 // auch ohne NVIDIA-Karte. Was hier nicht aufgeht, fällt sofort auf Software
-// zurück — statt mitten im ersten Gespräch.
+// zurück — statt mitten im ersten Gespräch. Seit hwenc.21 steht jeder Schritt
+// mit Grund im hwenc.log (vorher nur im WebRTC-Protokoll, das in keinem
+// Diagnose-Bündel ankommt).
 bool WegGeht(const char* encoder, enum AVHWDeviceType typ, const char* name) {
   const auto& api = ffmpeg::Zugriff();
   if (!api.avcodec_find_encoder_by_name(encoder)) {
     RTC_LOG(LS_INFO) << "[hwenc] FFmpeg ohne " << encoder;
+    Protokoll("Encoder-Wahl: FFmpeg ohne %s", encoder);
     return false;
   }
   AVBufferRef* geraet = nullptr;
@@ -115,7 +212,17 @@ bool WegGeht(const char* encoder, enum AVHWDeviceType typ, const char* name) {
   if (r < 0 || !geraet) {
     RTC_LOG(LS_INFO) << "[hwenc] " << name << "-Gerät nicht zu öffnen ("
                      << ffmpeg::FehlerText(r) << ")";
+    Protokoll("Encoder-Wahl: %s-Gerät nicht zu öffnen (%s)", name, ffmpeg::FehlerText(r).c_str());
     return false;
+  }
+  if (typ == AV_HWDEVICE_TYPE_VAAPI) {
+    std::string befund;
+    const bool kann = VaKannKodieren(geraet, &befund);
+    Protokoll("Encoder-Wahl: VA-Treiber %s — %s", VaTreiber(geraet).c_str(), befund.c_str());
+    if (!kann) {
+      api.av_buffer_unref(&geraet);
+      return false;
+    }
   }
   // hwenc.19: Das VA-API-Gerät der Probe bleibt als Dauergerät des Prozesses
   // (s. `VaDauerGeraetSetzen`) — die Probe läuft beim Start, bevor Oberfläche
@@ -130,19 +237,50 @@ bool WegGeht(const char* encoder, enum AVHWDeviceType typ, const char* name) {
 
 // Einmal ermittelt, dann gemerkt: -1 = keiner, sonst der Backend-Wert.
 int WegErmitteln() {
-  if (!ffmpeg::Laden()) return -1;
+  if (!ffmpeg::Laden()) {
+    Protokoll("Encoder-Wahl: FFmpeg nicht geladen — Software");
+    return -1;
+  }
+  const std::string schalter = HwencSchalter();
+  if (schalter == "0" || schalter == "aus") {
+    Protokoll("Encoder-Wahl: HONEYCORD_HWENC=%s — Software", schalter.c_str());
+    return -1;
+  }
+  const bool nur_va = schalter == "vaapi";
+  const bool nur_nv = schalter == "nvenc";
+  if (!schalter.empty() && !nur_va && !nur_nv)
+    Protokoll("Encoder-Wahl: HONEYCORD_HWENC=%s unbekannt — automatisch", schalter.c_str());
+  else if (nur_va || nur_nv)
+    Protokoll("Encoder-Wahl: HONEYCORD_HWENC=%s", schalter.c_str());
   // ★ NVIDIA zuerst: Steckt eine NVIDIA-Karte im Rechner, ist sie fast immer
   // die kräftigere, und ihr VA-API-Treiber kann ohnehin nur dekodieren.
-  if (NvidiaKnotenDa() &&
-      WegGeht("h264_nvenc", AV_HWDEVICE_TYPE_CUDA, "CUDA")) {
-    RTC_LOG(LS_INFO) << "[hwenc] NVENC verfügbar (" << ffmpeg::GeladeneBibliothek() << ")";
-    return static_cast<int>(HwH264Encoder::Backend::kNvenc);
+  if (!nur_va) {
+    if (NvidiaKnotenDa()) {
+      Protokoll("Encoder-Wahl: NVIDIA-Knoten da, Treiber: %s", NvidiaTreiberFassung().c_str());
+      std::string grund;
+      if (!WegGeht("h264_nvenc", AV_HWDEVICE_TYPE_CUDA, "CUDA")) {
+        Protokoll("Encoder-Wahl: NVENC nicht möglich (CUDA) — weiter%s",
+                  nur_nv ? " nicht (nur nvenc)" : " mit VA-API");
+      } else if (!NvencOeffnenGeht(&grund)) {
+        Protokoll("Encoder-Wahl: NVENC-Probe gescheitert (%s) — weiter%s", grund.c_str(),
+                  nur_nv ? " nicht (nur nvenc)" : " mit VA-API");
+      } else {
+        RTC_LOG(LS_INFO) << "[hwenc] NVENC verfügbar (" << ffmpeg::GeladeneBibliothek() << ")";
+        Protokoll("Encoder-Wahl: NVENC (Probe geöffnet, %s)", ffmpeg::GeladeneBibliothek().c_str());
+        return static_cast<int>(HwH264Encoder::Backend::kNvenc);
+      }
+    } else if (nur_nv) {
+      Protokoll("Encoder-Wahl: HONEYCORD_HWENC=nvenc, aber kein /dev/nvidia*");
+    }
   }
-  if (RenderKnotenDa() && WegGeht("h264_vaapi", AV_HWDEVICE_TYPE_VAAPI, "VA-API")) {
+  if (!nur_nv && RenderKnotenDa() && WegGeht("h264_vaapi", AV_HWDEVICE_TYPE_VAAPI, "VA-API")) {
     RTC_LOG(LS_INFO) << "[hwenc] VA-API verfügbar (" << ffmpeg::GeladeneBibliothek() << ")";
+    Protokoll("Encoder-Wahl: VA-API (%s)", ffmpeg::GeladeneBibliothek().c_str());
     return static_cast<int>(HwH264Encoder::Backend::kVaapi);
   }
   RTC_LOG(LS_INFO) << "[hwenc] kein Hardware-Encoder — Software";
+  Protokoll("Encoder-Wahl: kein Hardware-Encoder — Software (Grafik: %s)",
+            GpuBeschreibung().c_str());
   return -1;
 }
 
@@ -633,6 +771,8 @@ int32_t HwH264Encoder::CodecOeffnen() {
   r = api.avcodec_open2(ctx_, codec, nullptr);
   if (r < 0) {
     RTC_LOG(LS_ERROR) << "[hwenc] Encoder öffnen: " << ffmpeg::FehlerText(r);
+    Protokoll("Encoder öffnen gescheitert: %s %ux%u — %s", nvenc ? "NVENC" : "VA-API", width_,
+              height_, ffmpeg::FehlerText(r).c_str());
     CodecSchliessen();
     return WEBRTC_VIDEO_CODEC_ERROR;
   }
@@ -844,7 +984,10 @@ int32_t HwH264Encoder::Encode(
   }
 
   if (!ctx_ && oeffnen_scheiterte_) {
-    if (misslungene_versuche_ >= 10) return WEBRTC_VIDEO_CODEC_FALLBACK_SOFTWARE;
+    if (misslungene_versuche_ >= 10) {
+      Protokoll("Encoder: 10 Öffnungsversuche gescheitert — Software");
+      return WEBRTC_VIDEO_CODEC_FALLBACK_SOFTWARE;
+    }
     if (++wiederanlauf_zaehler_ % 30 != 0) return WEBRTC_VIDEO_CODEC_ERROR;
     width_ = eingang->width();
     height_ = eingang->height();
@@ -1039,7 +1182,17 @@ int32_t HwH264Encoder::Encode(
     stempel_.erase(pts);
     return WEBRTC_VIDEO_CODEC_ERROR;
   }
-  r = api.avcodec_send_frame(ctx_, hinein);
+  // Testschalter (hwenc.21): HC_TEST_SEND_FEHLER_AB=<n> lässt ab dem n-ten
+  // Bild nach jedem Öffnen JEDES send_frame scheitern — für den Zähler unten.
+  static const int64_t test_send_fehler_ab = [] {
+    const char* e = std::getenv("HC_TEST_SEND_FEHLER_AB");
+    return e ? std::atoll(e) : 0LL;
+  }();
+  if (test_send_fehler_ab > 0 && versuche_seit_oeffnen_ >= test_send_fehler_ab) {
+    r = AVERROR(EIO);
+  } else {
+    r = api.avcodec_send_frame(ctx_, hinein);
+  }
   if (r == AVERROR(EAGAIN)) {
     // ★ EAGAIN heißt „nimm erst die Ausgabe ab und schick DASSELBE Bild
     // nochmal" (Prüfbefund 19.09.2026). Es als Erfolg zu behandeln, hätte das
@@ -1051,9 +1204,33 @@ int32_t HwH264Encoder::Encode(
   if (r < 0) {
     RTC_LOG(LS_ERROR) << "[hwenc] send_frame: " << ffmpeg::FehlerText(r);
     stempel_.erase(pts);
+    // ★★ hwenc.21 (05.12.2026): Bis hwenc.20 blieb ein dauerhaft scheiternder
+    // Encoder offen — jedes Bild ein Fehler, kein Neuöffnen, kein Rückfall: das
+    // Bild fror ein (denkbar nach Suspend mit ungültigem CUDA-/VA-Kontext).
+    // Jetzt: nach 30 Fehlern in Folge zu und über den vorhandenen Wiederanlauf
+    // neu öffnen; bricht er dreimal so zusammen, Software.
+    ++send_fehler_in_folge_;
+    if (send_fehler_in_folge_ == 1 || send_fehler_in_folge_ % 30 == 0)
+      Protokoll("send_frame gescheitert (%d in Folge): %s", send_fehler_in_folge_,
+                ffmpeg::FehlerText(r).c_str());
+    if (send_fehler_in_folge_ >= 30) {
+      send_fehler_in_folge_ = 0;
+      CodecSchliessen();
+      if (++send_zusammenbrueche_ >= 3) {
+        Protokoll("Encoder: dreimal 30 Fehler in Folge — Software");
+        return WEBRTC_VIDEO_CODEC_FALLBACK_SOFTWARE;
+      }
+      Protokoll("Encoder: 30 Fehler in Folge — schließen, neu öffnen (%d. Mal)",
+                send_zusammenbrueche_);
+      oeffnen_scheiterte_ = true;
+      ++misslungene_versuche_;
+    }
     return WEBRTC_VIDEO_CODEC_ERROR;
   }
+  send_fehler_in_folge_ = 0;
   ++bilder_seit_oeffnen_;   // erst jetzt hat der Encoder ein Bild (M6)
+  // Läuft er nach einem Zusammenbruch wieder 10 s (300 Bilder), zählt der nicht mehr.
+  if (send_zusammenbrueche_ > 0 && bilder_seit_oeffnen_ >= 300) send_zusammenbrueche_ = 0;
 
   PaketeAbholen();
 

@@ -131,6 +131,38 @@ int main(int argc, char** argv) {
   webrtc::HcDmaBufWandler* wandler = webrtc::HcDmaBufWandlerPlatz().load();
   if (!wandler) { std::printf("FEHL: kein Wandler eingetragen\n"); return 1; }
 
+  // ★ hwenc.21: NK_NUR_PROBE=1 — nur Encoder-Wahl (steht in hwenc.log) und die
+  // Modifier-Regel prüfen, NICHTS kodieren. Damit läuft der Lauf auch auf AMD
+  // ohne VCN-Risiko (kein Encoder-Kontext).
+  if (std::getenv("NK_NUR_PROBE")) {
+    struct Fall { uint64_t mod; bool unbrauchbar; const char* was; };
+    const Fall faelle[] = {
+        {0x0000000000000000ULL, false, "LINEAR"},
+        {0x0100000000000002ULL, false, "Intel Y"},
+        {0x0100000000000009ULL, false, "Intel 4"},
+        {0x0100000000000006ULL, true, "Intel RC_CCS"},
+        {0x0100000000000008ULL, true, "Intel RC_CCS_CC"},
+        {0x0200000000000001ULL, false, "AMD"},
+        {0x0300000000000010ULL, true, "NVIDIA 16Bx2"},
+        {0x0300000000606014ULL, true, "NVIDIA Block-Linear"},
+        {0x0800000000000001ULL, true, "ARM AFBC"},
+    };
+    int fehler = 0;
+    for (const auto& f : faelle) {
+      webrtc::HcDmaBufBild p;
+      p.strom_breite = p.breite = qb;
+      p.strom_hoehe = p.hoehe = qh;
+      p.spa_format = 8;
+      p.modifier = f.mod;
+      const bool u = wandler->ModifierUnbrauchbar(p);
+      std::printf("%s 0x%016llx %-20s unbrauchbar=%d (soll %d)\n", u == f.unbrauchbar ? "ok  " : "FEHL",
+                  static_cast<unsigned long long>(f.mod), f.was, u, f.unbrauchbar);
+      if (u != f.unbrauchbar) ++fehler;
+    }
+    std::printf("%s: Modifier-Regel %d Fehler\n", fehler ? "FEHL" : "BESTANDEN", fehler);
+    return fehler ? 1 : 0;
+  }
+
   void* lib = dlopen("libgbm.so.1", RTLD_NOW);
   if (!lib) { std::printf("FEHL: libgbm.so.1 fehlt\n"); return 2; }
   Gbm g;

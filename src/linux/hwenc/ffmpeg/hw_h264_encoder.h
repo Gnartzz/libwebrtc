@@ -13,8 +13,9 @@
 // mehr Leuten benutzt, als wir je erreichen. Gemessen am 19.09.2026: Der UM890
 // (Radeon 780M, Mesa 25.1.9) bietet `VAEntrypointEncSlice` für H.264
 // Baseline/Main/High, und libavcodec.so.61 trägt `h264_vaapi`. Dasselbe gilt
-// auf jedem Intel- und (mit dem offenen Treiber) auch auf NVIDIA-System — EIN
-// Encoder deckt damit alle drei Hersteller ab.
+// auf jedem Intel-System. NVIDIA kodiert über NVENC (`h264_nvenc`): dessen
+// VA-Treiber (nvidia-vaapi-driver) kann nur dekodieren, nouveau gar nicht —
+// berichtigt in hwenc.21, vorher stand hier „auch NVIDIA über VA-API“.
 //
 // ★ ZUR LAUFZEIT GELADEN, nie gebunden: siehe `ffmpeg_lader.h`. Fehlende
 // Bibliothek, fehlender Encoder, fehlendes /dev/dri, falsche Hauptversion —
@@ -285,6 +286,9 @@ class HwH264Encoder : public webrtc::VideoEncoder {
   // nur für den Testschalter HC_TEST_ERSTES_BILD_FEHLER.
   int64_t versuche_seit_oeffnen_ = 0;
   int misslungene_versuche_ = 0;
+  // hwenc.21: send_frame-Fehler in Folge und daraus folgende Neuöffnungen.
+  int send_fehler_in_folge_ = 0;
+  int send_zusammenbrueche_ = 0;
   int64_t wiederanlauf_zaehler_ = 0;
   // Einmalige Warnung, wenn ein angefordertes Keyframe nicht als solches
   // zurückkam — die billigste Messung für „greift pict_type wirklich?".
