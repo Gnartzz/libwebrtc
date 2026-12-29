@@ -10,13 +10,13 @@ waiting for the FW fix. If we really want a workaround then it must only be done
 affected FW versions.“; bcheng (AMD): INITIALIZE soll den Sitzungsspeicher selbst nullen, AMD hat ein internes
 Ticket und meldet sich in den Mesa-Meldungen. Darum bittet der Kommentar NICHT um Wiederaufnahme, sondern
 liefert Daten für den Firmware-Fix. linux-firmware: VCN 4.0.2/4.0.5 seit 16.10.2026 unverändert (bis Tag 20261224).
-0x09118037 = Revision 55, ENC 1.24, DEC 9 (Bits 0–11, 12–19, 20–23, 24–27) — dieselbe Firmware wie in #16824.
+0x09118037 = Revision 55, ENC 1.24, DEC 9 (Bits 0–11, 12–19, 20–23, 24–27) — dieselbe Firmware-Revision wie in #16824 (andere Datei: vcn_4_0_2.bin statt vcn_4_0_5.bin).
 
 Alles ab der Linie unten einfügen.
 
 ---
 
-Another data point for the firmware ticket mentioned in !46500: the same hang on a **different VCN 4 part with the same firmware**, and it does not need a size change.
+Another data point for the firmware ticket mentioned in !46500: the same hang on a **different VCN 4 part with the same firmware revision (55, ENC 1.24)**, and it does not need a size change.
 
 **System:** Ryzen 9 8945HS, Radeon 780M (Phoenix, PCI 1002:1900, **VCN 4.0.2**), VCN firmware 0x09118037 = **ENC 1.24, DEC 9, revision 55** (linux-firmware 20261019; the VCN 4.0.2/4.0.5 images are unchanged up to tag 20261224), kernel 7.3.5 (CachyOS), Mesa 26.2.7 (Flatpak GL.default 25.08-extra and an own build) and 26.3.1 (Arch), libva 2.24, FFmpeg 7.1.5 `h264_vaapi` (CBR, low delay, no B-frames, 1280x720 and 1920x1080).
 
